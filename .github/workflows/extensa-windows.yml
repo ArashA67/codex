@@ -38,6 +38,21 @@ jobs:
         shell: pwsh
         run: |
           python integrations/extensa-windows/smoke.py "$env:RUNNER_TEMP/extensa-test" "$env:RUNNER_TEMP/extensa-evidence"
+      - name: Print desktop diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          $testRoot = Join-Path $env:RUNNER_TEMP 'extensa-test/extensa-desktop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'extensa-evidence'
+          foreach ($file in @("$testRoot/launch.log","$testRoot/codex-home/config.toml","$evidence/qwen-chat.md","$evidence/requests.json")) {
+            if (Test-Path -LiteralPath $file) { Write-Host $file; Get-Content -LiteralPath $file -Tail 100 }
+          }
+          if (Test-Path -LiteralPath "$testRoot/codex-home") {
+            Get-ChildItem -LiteralPath "$testRoot/codex-home" -File -Recurse -Include '*.log','rollout-*.jsonl' | ForEach-Object {
+              Write-Host $_.FullName
+              Get-Content -LiteralPath $_.FullName -Tail 6 | ForEach-Object { $_.Substring(0, [Math]::Min($_.Length, 1600)) }
+            }
+          }
       - name: Save desktop test evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -47,10 +62,11 @@ jobs:
             ${{ runner.temp }}/extensa-evidence
             ${{ runner.temp }}/extensa-test/extensa-desktop/launch.log
       - name: Package the launcher
-        shell: pwsh
-        run: |
-          Compress-Archive -LiteralPath 'integrations/extensa-windows/Start Qwen.cmd','integrations/extensa-windows/Start Qwen.pyw','integrations/extensa-windows/README.md' -DestinationPath 'Extensa-Desktop-Windows.zip'
-      - uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4
         with:
           name: Extensa-Desktop-Windows
-          path: Extensa-Desktop-Windows.zip
+          if-no-files-found: error
+          path: |
+            integrations/extensa-windows/Start Qwen.cmd
+            integrations/extensa-windows/Start Qwen.pyw
+            integrations/extensa-windows/README.md
