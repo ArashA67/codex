@@ -16,28 +16,20 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
-      - name: Stage the pinned Codex runtime
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build the single-file Windows launcher
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $runtime = Join-Path $env:RUNNER_TEMP 'extensa-test/codex-runtime'
-          New-Item -ItemType Directory -Force $runtime | Out-Null
-          $archive = Join-Path $env:RUNNER_TEMP 'codex-package.tar.gz'
-          $url = 'https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-package-x86_64-pc-windows-msvc.tar.gz'
-          Invoke-WebRequest -Uri $url -OutFile $archive
-          $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash
-          if ($sha -ne '046e192bf216ee99937a2fbfec376446a1aa3fc4983099e5f7b2f037c76b7bee') { throw 'Codex archive checksum mismatch.' }
-          tar -xzf $archive -C $runtime
-          if ($LASTEXITCODE -ne 0) { throw 'Could not extract Codex.' }
-          if (!(Test-Path (Join-Path $runtime 'bin/codex.exe'))) {
-            $exe = @(Get-ChildItem -LiteralPath $runtime -Filter codex.exe -File -Recurse)
-            if ($exe.Count -ne 1) { throw 'Unexpected Codex runtime layout.' }
-            Copy-Item -LiteralPath $exe[0].Directory.FullName -Destination (Join-Path $runtime 'bin') -Recurse
-          }
-      - name: Test the native GUI and a streamed local reply
+          python -m pip install "pyinstaller==6.16.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m PyInstaller --noconfirm --clean --noupx --onefile --windowed --name Extensa-Qwen 'integrations/extensa-windows/Start Qwen.pyw'
+      - name: Open the packaged executable and verify a streamed chat reply
         shell: pwsh
         run: |
-          python integrations/extensa-windows/smoke.py "$env:RUNNER_TEMP/extensa-test" "$env:RUNNER_TEMP/extensa-evidence"
+          python integrations/extensa-windows/smoke.py "$env:RUNNER_TEMP/extensa-test" "$env:RUNNER_TEMP/extensa-evidence" --exe 'dist/Extensa-Qwen.exe'
       - name: Print desktop diagnostics
         if: failure()
         shell: pwsh
@@ -70,3 +62,41 @@ jobs:
             integrations/extensa-windows/Start Qwen.cmd
             integrations/extensa-windows/Start Qwen.pyw
             integrations/extensa-windows/README.md
+      - name: Save the tested executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: Extensa-Qwen-Windows-x64
+          path: dist/Extensa-Qwen.exe
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish the tested Windows download
+    needs: desktop
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/extensa-qwen4-windows'
+    permissions:
+      contents: write
+    concurrency: extensa-desktop-release
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: extensa-desktop-v0.1.0
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Extensa-Qwen-Windows-x64
+          path: package
+      - name: Publish a versioned prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "This version already has a release."
+            exit 0
+          fi
+          sha256sum package/Extensa-Qwen.exe
+          gh release create "$RELEASE_TAG" package/Extensa-Qwen.exe \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Extensa Qwen desktop for Windows x64 (0.1.0)" \
+            --notes "Download Extensa-Qwen.exe and double-click it. The launcher uses the Windows Extensa engine and Qwen model files already in D:\LocalAI\Extensa. It downloads any missing desktop components on first use. The packaged executable passed a Windows GUI chat test using a mock inference server."

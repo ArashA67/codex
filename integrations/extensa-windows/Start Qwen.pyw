@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -25,6 +26,8 @@ GUI_URL = "https://github.com/allquixotic/codex-gui/releases/download/v0.4.0/cod
 GUI_HASH = "7a120a888da0d0ef54c12164041aa4d4afb67d65a8c0649c1fb4004f9e2ada46"
 SHIM_URL = "https://github.com/pige0n-ai/codex-shim/releases/download/v0.6.6/codex-shim-v0.6.6-x86_64-pc-windows-msvc.exe"
 SHIM_HASH = "409568aff76894490670d3bd5a88c57a319aa41185e188bda1022d79e734b1ab"
+CODEX_URL = "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-package-x86_64-pc-windows-msvc.tar.gz"
+CODEX_HASH = "046e192bf216ee99937a2fbfec376446a1aa3fc4983099e5f7b2f037c76b7bee"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -48,6 +51,37 @@ def download(url, checksum, path):
         part.replace(path)
     finally:
         part.unlink(missing_ok=True)
+
+
+def codex_runtime(root, state, progress):
+    installed = root / "codex-runtime" / "bin" / "codex.exe"
+    if installed.is_file():
+        return installed
+
+    runtime = state / "codex-0.174.0"
+    if not runtime.is_dir():
+        progress("Downloading the Codex runtime (198 MB on first use)...")
+        with tempfile.TemporaryDirectory(dir=state) as temporary:
+            temporary = Path(temporary)
+            archive = temporary / "codex.tar.gz"
+            download(CODEX_URL, CODEX_HASH, archive)
+            staged = temporary / "runtime"
+            staged.mkdir()
+            with tarfile.open(archive, "r|gz") as files:
+                for entry in files:
+                    if entry.isdir():
+                        continue
+                    target = (staged / entry.name).resolve()
+                    if not entry.isfile() or not target.is_relative_to(staged):
+                        raise RuntimeError("Unexpected entry in the Windows Codex package.")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with files.extractfile(entry) as source, target.open("xb") as out:
+                        shutil.copyfileobj(source, out)
+            if len(list(staged.rglob("codex.exe"))) != 1:
+                raise RuntimeError("The downloaded package is missing the Codex application.")
+            staged.rename(runtime)
+    binary, = runtime.rglob("codex.exe")
+    return binary
 
 
 def get_json(port, route):
@@ -109,7 +143,11 @@ def run(root, progress, smoke):
     owned = []
     try:
         with (state / "launch.log").open("w", encoding="utf-8") as log:
-            launch(root, state, progress, smoke, owned, log)
+            try:
+                launch(root, state, progress, smoke, owned, log)
+            except Exception as error:
+                print(f"Startup failed: {error}", file=log)
+                raise
     finally:
         for child in reversed(owned):
             if child.poll() is None:
@@ -182,12 +220,15 @@ def responses_endpoint(bridge_port):
 
 
 def launch(root, state, progress, smoke, owned, log):
-    codex = root / "codex-runtime" / "bin" / "codex.exe"
-    if not codex.is_file():
-        raise RuntimeError(f"Missing the Codex 0.174.0 Windows runtime at {codex}")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("CODEX_SHIM_")}
     for key in ("EXTENSA_LOCAL_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"):
         env.pop(key, None)
+    if getattr(sys, "frozen", False):
+        # Keep the bundled Python DLLs and Tcl paths out of external applications.
+        if not ctypes.windll.kernel32.SetDllDirectoryW(None):
+            raise ctypes.WinError()
+        env.pop("TCL_LIBRARY", None)
+        env.pop("TK_LIBRARY", None)
     home = state / "codex-home"
     home.mkdir(exist_ok=True)
     env.update(CODEX_HOME=str(home), EXTENSA_CPU_THREADS="8")
@@ -208,6 +249,7 @@ def launch(root, state, progress, smoke, owned, log):
                          "--vram-headroom", "512", "--effort", "off"], env, log, owned, source)
         wait_for(process, check_engine, 180)
 
+    codex = codex_runtime(root, state, progress)
     progress("Preparing the Windows GUI and API bridge (first launch downloads about 163 MB)...")
     shim = state / "codex-shim-0.6.6.exe"
     archive = state / "codex-gui-0.4.0.zip"
@@ -281,13 +323,9 @@ models:
             endpoint.shutdown()
 
 
-
 def main():
     root = Path(os.environ.get("EXTENSA_HOME", r"D:\LocalAI\Extensa")).resolve()
-    smoke = "--smoke" in sys.argv
-    if smoke:
-        run(root, lambda s: print(s, flush=True) if s else None, True)
-        return
+    smoke = "--smoke" in sys.argv or os.environ.get("EXTENSA_DESKTOP_SMOKE") == "1"
     import tkinter as tk
     from tkinter import messagebox
     window = tk.Tk()
@@ -296,22 +334,27 @@ def main():
     status = tk.StringVar(value="Starting local Qwen...")
     tk.Label(window, textvariable=status, padx=24, pady=20, wraplength=400).pack()
     mailbox = queue.Queue()
+    failure = None
+
     def work():
         try:
-            run(root, mailbox.put, False)
+            run(root, mailbox.put, smoke)
         except Exception as exc:
             mailbox.put(exc)
         finally:
             mailbox.put(False)
     def update():
+        nonlocal failure
         while not mailbox.empty():
             notice = mailbox.get()
             if notice is False:
                 window.destroy()
                 return
             if isinstance(notice, Exception):
-                window.deiconify()
-                messagebox.showerror("Extensa Qwen", f"{notice}\n\nLog: {root / 'extensa-desktop' / 'launch.log'}", parent=window)
+                failure = notice
+                if not smoke:
+                    window.deiconify()
+                    messagebox.showerror("Extensa Qwen", f"{notice}\n\nLog: {root / 'extensa-desktop' / 'launch.log'}", parent=window)
             elif notice is None:
                 window.withdraw()
             else:
@@ -321,12 +364,18 @@ def main():
     threading.Thread(target=work, daemon=False).start()
     window.after(50, update)
     window.mainloop()
+    if failure is not None:
+        if sys.stderr:
+            print(failure, file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        if "--smoke" in sys.argv:
-            raise
-        ctypes.windll.user32.MessageBoxW(None, str(error), "Extensa Qwen", 0x10)
+        if "--smoke" not in sys.argv and os.environ.get("EXTENSA_DESKTOP_SMOKE") != "1":
+            ctypes.windll.user32.MessageBoxW(None, str(error), "Extensa Qwen", 0x10)
+        elif sys.stderr:
+            print(error, file=sys.stderr)
+        raise SystemExit(1)

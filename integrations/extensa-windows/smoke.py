@@ -13,7 +13,7 @@ from pathlib import Path
 MODEL = "qwen4-abliterated"
 
 
-def run(root, evidence):
+def run(root, evidence, executable=None):
     evidence.mkdir(parents=True, exist_ok=True)
     project = evidence / "project"
     project.mkdir(exist_ok=True)
@@ -71,13 +71,15 @@ def run(root, evidence):
              {"send": prompt}, {"wait": 750}, {"wait_idle": 60000}, {"wait": 300},
              {"transcript": "export:" + str(transcript)}, {"snapshot": str(screenshot)}, {"quit": True}]
     automation.write_text(json.dumps(steps), encoding="utf-8")
-    env = dict(os.environ, EXTENSA_HOME=str(root), CODEX_GUI_AUTOMATION=str(automation))
+    env = dict(os.environ, EXTENSA_HOME=str(root), CODEX_GUI_AUTOMATION=str(automation),
+               EXTENSA_DESKTOP_SMOKE="1")
     with ThreadingHTTPServer(("127.0.0.1", 8087), Handler) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
             launcher = Path(__file__).with_name("Start Qwen.pyw")
-            subprocess.run([sys.executable, str(launcher), "--smoke"], env=env, check=True, timeout=600)
+            command = [str(executable.resolve())] if executable else [sys.executable, str(launcher)]
+            subprocess.run(command, cwd=evidence, env=env, check=True, timeout=600)
         finally:
             server.shutdown()
             worker.join()
@@ -100,5 +102,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("evidence", type=Path)
+    parser.add_argument("--exe", type=Path, help="Test the packaged Windows launcher")
     args = parser.parse_args()
-    run(args.root.resolve(), args.evidence.resolve())
+    run(args.root.resolve(), args.evidence.resolve(), args.exe)
