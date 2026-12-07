@@ -1,6 +1,8 @@
 """Double-click to run Extensa Qwen in a native Codex window. Python 3.9+ on Windows."""
 import ctypes
 import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import msvcrt
 import os
@@ -120,6 +122,65 @@ def run(root, progress, smoke):
         lock.close()
 
 
+def responses_endpoint(bridge_port):
+    """Adapt the optional encrypted reasoning include that Codex 0.174 always sends."""
+    class Handler(BaseHTTPRequestHandler):
+        def forward(self):
+            if not self.path.startswith("/v1/") or self.headers.get("Transfer-Encoding"):
+                self.send_error(400, "Expected a local v1 request with a known length")
+                return
+            body = None
+            try:
+                if self.command == "POST":
+                    length = int(self.headers["Content-Length"])
+                    if length < 0:
+                        raise ValueError("invalid length")
+                    body = self.rfile.read(length)
+                    if self.path.split("?", 1)[0] == "/v1/responses":
+                        payload = json.loads(body)
+                        includes = payload.get("include")
+                        if isinstance(includes, list) and "reasoning.encrypted_content" in includes:
+                            payload["include"] = [item for item in includes if item != "reasoning.encrypted_content"]
+                            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            except (TypeError, ValueError, UnicodeError):
+                self.send_error(400, "Invalid Responses request")
+                return
+            upstream = http.client.HTTPConnection(LOCAL, bridge_port, timeout=600)
+            sent_headers = False
+            try:
+                headers = {key: self.headers[key] for key in ("Content-Type", "Accept") if key in self.headers}
+                upstream.request(self.command, self.path, body=body, headers=headers)
+                with upstream.getresponse() as reply:
+                    self.send_response(reply.status, reply.reason)
+                    for key, value in reply.getheaders():
+                        if key.lower() in ("content-type", "content-length", "cache-control", "retry-after", "x-request-id"):
+                            self.send_header(key, value)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    sent_headers = True
+                    while True:
+                        chunk = reply.read1(64 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except (OSError, http.client.HTTPException):
+                if not sent_headers:
+                    self.send_error(502, "The local API bridge could not complete the request")
+            finally:
+                self.close_connection = True
+                upstream.close()
+
+        do_GET = do_POST = forward
+
+        def log_message(self, fmt, *args):
+            pass
+
+    return ThreadingHTTPServer((LOCAL, 0), Handler)
+
+
 def launch(root, state, progress, smoke, owned, log):
     codex = root / "codex-runtime" / "bin" / "codex.exe"
     if not codex.is_file():
@@ -196,21 +257,29 @@ models:
         return any(m.get("slug") == MODEL and m.get("context_window") == CONTEXT
                    for m in catalog.get("models", []))
     wait_for(bridge, catalog_ready, 30)
-    app_port = free_port()
-    address = f"ws://{LOCAL}:{app_port}"
-    server = start([codex, "-c", 'approval_policy="on-request"', "-c",
-                    'sandbox_mode="workspace-write"', "app-server", "--listen", address],
-                   env, log, owned, working)
-    wait_for(server, lambda: port_open(app_port), 40)
-    progress("Opening the Qwen desktop window...")
-    args = [gui, "--remote", address]
-    if smoke:
-        args.extend(["--renderer", "software"])
-    window = start(args, env, log, owned, working)
-    progress(None)
-    result = window.wait()
-    if result:
-        raise RuntimeError(f"The desktop window exited with code {result}.")
+    with responses_endpoint(port) as endpoint:
+        threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+        base_url = f"http://{LOCAL}:{endpoint.server_port}/v1"
+        try:
+            app_port = free_port()
+            address = f"ws://{LOCAL}:{app_port}"
+            server = start([codex, "-c", 'approval_policy="on-request"', "-c",
+                            'sandbox_mode="workspace-write"', "-c", f'model_providers.codex_shim.base_url="{base_url}"',
+                            "app-server", "--listen", address],
+                           env, log, owned, working)
+            wait_for(server, lambda: port_open(app_port), 40)
+            progress("Opening the Qwen desktop window...")
+            args = [gui, "--remote", address]
+            if smoke:
+                args.extend(["--renderer", "software"])
+            window = start(args, env, log, owned, working)
+            progress(None)
+            result = window.wait()
+            if result:
+                raise RuntimeError(f"The desktop window exited with code {result}.")
+        finally:
+            endpoint.shutdown()
+
 
 
 def main():
